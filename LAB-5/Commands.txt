@@ -1,0 +1,471 @@
+# Experiment 5: Building the `Website` Operator with `kubebuilder`
+
+
+
+* **Course:** 26CS52B1E – Kubernetes and Container Orchestration  
+
+* **Environment:** Ubuntu (WSL2) + Docker Desktop + 3-Node `kind` Cluster (`klu`)  
+
+* **Goal:** Scaffold a custom Kubernetes operator (`web.klu.edu/v1alpha1`), define CRD validation rules, verify API server admission checks, and run the controller reconciliation loop.
+
+
+
+---
+
+
+
+## Step 0: Verify Prerequisites in Ubuntu (WSL2)
+
+Before scaffolding the project, confirm that Go, `make`, `kubebuilder`, and the `kind-klu` cluster context are all accessible inside your Linux environment.
+
+
+
+```bash
+
+go version
+
+make --version
+
+kubectl config use-context kind-klu
+
+kubectl get nodes
+
+kubebuilder version
+
+```
+
+
+
+---
+
+
+
+## Step 1: Scaffold the Operator Project & API
+
+Create a clean directory inside your Linux home folder (`~`) and use `kubebuilder` to generate the operator boilerplate and the `Website` resource.
+
+
+
+```bash
+
+mkdir -p ~/website-operator
+
+cd ~/website-operator
+
+
+
+# Initialize the Go module and operator scaffold
+
+kubebuilder init --domain klu.edu --repo klu.edu/website-operator
+
+
+
+# Create the Website API (group: web, version: v1alpha1) and its controller
+
+kubebuilder create api --group web --version v1alpha1 --kind Website --resource --controller
+
+
+
+# Verify the generated API, controller, and sample files
+
+ls api/v1alpha1 internal/controller config/samples
+
+```
+
+
+
+---
+
+
+
+## Step 2: Define the `Website` Schema & Validation Markers
+
+Update `api/v1alpha1/website_types.go` to define `WebsiteSpec`, `WebsiteStatus`, OpenAPI validation markers (`MinLength`, `Minimum`, `Maximum`, `default`), and custom `kubectl get` printer columns.
+
+
+
+```bash
+
+cat > api/v1alpha1/website_types.go <<'EOF'
+
+/*
+
+Copyright 2026.
+
+
+
+Licensed under the Apache License, Version 2.0 (the "License");
+
+you may not use this file except in compliance with the License.
+
+You may obtain a copy of the License at
+
+
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+
+
+Unless required by applicable law or agreed to in writing, software
+
+distributed under the License is distributed on an "AS IS" BASIS,
+
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+
+See the License for the specific language governing permissions and
+
+limitations under the License.
+
+*/
+
+
+
+package v1alpha1
+
+
+
+import (
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"k8s.io/apimachinery/pkg/runtime"
+
+)
+
+
+
+// WebsiteSpec is what the user wants.
+
+type WebsiteSpec struct {
+
+	// message is the text shown on the home page.
+
+	// +kubebuilder:validation:MinLength=1
+
+	// +required
+
+	Message string `json:"message"`
+
+
+
+	// replicas is how many web server Pods to run (1 to 5, default 1).
+
+	// +kubebuilder:validation:Minimum=1
+
+	// +kubebuilder:validation:Maximum=5
+
+	// +kubebuilder:default=1
+
+	// +optional
+
+	Replicas *int32 `json:"replicas,omitempty"`
+
+}
+
+
+
+// WebsiteStatus is what the operator reports.
+
+type WebsiteStatus struct {
+
+	// readyReplicas is how many web server Pods are ready.
+
+	// +optional
+
+	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
+
+
+
+	// url is the address of the website inside the cluster.
+
+	// +optional
+
+	URL string `json:"url,omitempty"`
+
+
+
+	// conditions report progress, e.g. type "Available".
+
+	// +listType=map
+
+	// +listMapKey=type
+
+	// +optional
+
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+}
+
+
+
+// +kubebuilder:object:root=true
+
+// +kubebuilder:subresource:status
+
+// +kubebuilder:printcolumn:name="Replicas",type=integer,JSONPath=`.spec.replicas`
+
+// +kubebuilder:printcolumn:name="Ready",type=integer,JSONPath=`.status.readyReplicas`
+
+// +kubebuilder:printcolumn:name="Available",type=string,JSONPath=`.status.conditions[?(@.type=="Available")].status`
+
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+
+
+
+// Website is the Schema for the websites API.
+
+type Website struct {
+
+	metav1.TypeMeta   `json:",inline"`
+
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+
+
+	Spec   WebsiteSpec   `json:"spec,omitempty"`
+
+	Status WebsiteStatus `json:"status,omitempty"`
+
+}
+
+
+
+// +kubebuilder:object:root=true
+
+
+
+// WebsiteList contains a list of Website.
+
+type WebsiteList struct {
+
+	metav1.TypeMeta `json:",inline"`
+
+	metav1.ListMeta `json:"metadata,omitempty"`
+
+	Items           []Website `json:"items"`
+
+}
+
+
+
+func init() {
+
+	SchemeBuilder.Register(func(scheme *runtime.Scheme) error {
+
+		scheme.AddKnownTypes(GroupVersion, &Website{}, &WebsiteList{})
+
+		return nil
+
+	})
+
+}
+
+EOF
+
+```
+
+
+
+### Generate CRD Manifests & Inspect Rules
+
+Run `make manifests generate` to convert the Go markers into OpenAPI rules, then inspect the `replicas` block in the generated YAML.
+
+
+
+```bash
+
+make manifests generate
+
+grep -n -A8 "replicas:" config/crd/bases/web.klu.edu_websites.yaml
+
+```
+
+
+
+---
+
+
+
+## Step 3: Install & Inspect the Custom Resource Definition
+
+Install the generated CRD into the `klu` cluster and confirm that Kubernetes recognizes `Website` as a native API resource.
+
+
+
+```bash
+
+make install
+
+kubectl get crd websites.web.klu.edu
+
+kubectl api-resources --api-group=web.klu.edu
+
+kubectl explain website.spec
+
+```
+
+
+
+---
+
+
+
+## Step 4: Create `Website` Resources & Test API Server Validation
+
+Even with no operator running yet, the Kubernetes API server enforces our schema rules and default values.
+
+
+
+### 1. Create a Valid `Website` (`home`)
+
+```bash
+
+cat > config/samples/web_v1alpha1_website.yaml <<'EOF'
+
+apiVersion: web.klu.edu/v1alpha1
+
+kind: Website
+
+metadata:
+
+  name: home
+
+spec:
+
+  message: "Welcome to KL University"
+
+  replicas: 2
+
+EOF
+
+
+
+kubectl apply -f config/samples/web_v1alpha1_website.yaml
+
+kubectl get websites
+
+```
+
+
+
+### 2. Verify Rejection of Invalid Inputs
+
+```bash
+
+# Fails because replicas exceeds Maximum=5
+
+kubectl patch website home --type=merge -p '{"spec":{"replicas":9}}'
+
+
+
+# Fails because message violates MinLength=1
+
+kubectl patch website home --type=merge -p '{"spec":{"message":""}}'
+
+```
+
+
+
+### 3. Verify Default Value Injection (`about`)
+
+```bash
+
+kubectl create -f - <<'EOF'
+
+apiVersion: web.klu.edu/v1alpha1
+
+kind: Website
+
+metadata:
+
+  name: about
+
+spec:
+
+  message: "About us"
+
+EOF
+
+
+
+# Outputs '1' from +kubebuilder:default=1
+
+kubectl get website about -o jsonpath='{.spec.replicas}'; echo
+
+```
+
+
+
+---
+
+
+
+## Step 5: Add Logging & Run the Empty Operator
+
+Inject a log statement into `Reconcile` (`internal/controller/website_controller.go`) to observe when Kubernetes invokes the controller.
+
+
+
+### Terminal 1: Start the Operator Locally
+
+```bash
+
+sed -i 's/_ = logf.FromContext(ctx)/log := logf.FromContext(ctx)\n\tlog.Info("reconcile called", "website", req.NamespacedName)/' internal/controller/website_controller.go
+
+make run
+
+```
+
+> **Expected Behavior:** The manager logs `"reconcile called"` twice at startup—once for `default/home` and once for `default/about`.
+
+
+
+### Terminal 2: Trigger Resource Events
+
+Open a second Ubuntu window to modify and delete resources while watching Terminal 1 react in real time.
+
+
+
+```bash
+
+cd ~/website-operator
+
+
+
+# Triggers Reconcile on metadata update
+
+kubectl annotate website home demo=1
+
+
+
+# Triggers Reconcile on deletion
+
+kubectl delete website about
+
+
+
+# Confirms no child resources (ConfigMap, Deployment, Service) exist yet
+
+kubectl get configmap,deployment,service
+
+```
+
+
+
+---
+
+
+
+## Step 6: Stop the Operator & Preserve State for Experiment 6
+
+1. Return to **Terminal 1** and press **`Ctrl+C`** to stop `make run`.
+
+2. In **Terminal 2**, confirm that `home` is still present in the cluster (do **not** run `make uninstall`):
+
+
+
+```bash
+
+kubectl get websites
+
+```
