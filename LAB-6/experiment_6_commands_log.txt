@@ -1,0 +1,282 @@
+# Experiment 6: Write `Reconcile` and Deploy the `Website` Operator
+
+* **Course:** 26CS52B1E – Kubernetes and Container Orchestration  
+* **Environment:** Ubuntu (WSL2) + Docker Desktop + 3-Node `kind` Cluster (`klu`)  
+* **Goal:** Implement a 4-stage `Reconcile` loop (`Get`, `ConfigMap`, `Deployment`, `Service`), prove scaling, self-healing, source-of-truth enforcement, and garbage collection, and deploy the operator inside the cluster under least-privilege RBAC permissions.
+
+---
+
+## Step 0: Check the Starting Point (`Ubuntu Window 1`)
+Navigate to the `~/website-operator` project from Experiment 5, select the `kind-klu` context, and verify that the `home` `Website` custom resource exists.
+
+```bash
+cd ~/website-operator
+kubectl config use-context kind-klu
+kubectl get websites
+```
+
+---
+
+## Step 1: Implement `Reconcile` in `website_controller.go` (`Ubuntu Window 1`)
+Replace `internal/controller/website_controller.go` with the complete controller logic (`1. GET`, `2. CONFIGMAP`, `3. DEPLOYMENT`, `4. SERVICE`) and `Owns()` watches in `SetupWithManager`.
+
+```bash
+cat > internal/controller/website_controller.go <<'EOF'
+/*
+Website controller – KL University, Kubernetes and Container Orchestration (Week 3 version).
+Basic reconcile: for every Website, make sure a ConfigMap, a Deployment and a Service exist.
+Replace internal/controller/website_controller.go with this file, then run: make manifests
+*/
+
+package controller
+
+import (
+	"context" // carries cancellation into API calls
+
+	appsv1 "k8s.io/api/apps/v1"                                    // Deployment type
+	corev1 "k8s.io/api/core/v1"                                    // ConfigMap, Service, Pod types
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"                  // ObjectMeta
+	"k8s.io/apimachinery/pkg/runtime"                              // Scheme (needed for owner references)
+	"k8s.io/apimachinery/pkg/util/intstr"                          // port numbers for the Service
+	ctrl "sigs.k8s.io/controller-runtime"                          // Manager, Request, Result
+	"sigs.k8s.io/controller-runtime/pkg/client"                    // client: reads from cache, writes to API server
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil" // CreateOrUpdate, SetControllerReference
+	logf "sigs.k8s.io/controller-runtime/pkg/log"                  // structured logging
+
+	webv1alpha1 "klu.edu/website-operator/api/v1alpha1" // our Website type
+)
+
+// WebsiteReconciler reconciles a Website object.
+type WebsiteReconciler struct {
+	client.Client                 // embedded client: r.Get, r.Create, r.Update...
+	Scheme        *runtime.Scheme // type registry, used by SetControllerReference
+}
+
+// RBAC markers: controller-gen turns these into the operator's ClusterRole (make manifests).
+// +kubebuilder:rbac:groups=web.klu.edu,resources=websites,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=web.klu.edu,resources=websites/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=web.klu.edu,resources=websites/finalizers,verbs=update
+// +kubebuilder:rbac:groups="",resources=configmaps;services,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
+
+// Reconcile makes the cluster match one Website's spec. It is called for every change.
+func (r *WebsiteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	log := logf.FromContext(ctx) // logger that already includes the Website's name
+
+	// 1. GET the Website from the cache.
+	site := &webv1alpha1.Website{}
+	if err := r.Get(ctx, req.NamespacedName, site); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err) // deleted: children are removed by GC
+	}
+
+	// 2. CONFIGMAP holding the home page.
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: site.Name + "-html", Namespace: site.Namespace}}
+	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, cm, func() error {
+		cm.Data = map[string]string{"index.html": "<h1>" + site.Spec.Message + "</h1>\n"}
+		return controllerutil.SetControllerReference(site, cm, r.Scheme) // Website owns the ConfigMap
+	})
+	if err != nil {
+		return ctrl.Result{}, err // error: controller-runtime retries with back-off
+	}
+	log.Info("configmap reconciled", "operation", op) // op = created / updated / unchanged
+
+	// 3. DEPLOYMENT running nginx with the ConfigMap mounted as the web root.
+	labels := map[string]string{"app.kubernetes.io/name": "website", "app.kubernetes.io/instance": site.Name}
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: site.Name, Namespace: site.Namespace}}
+	op, err = controllerutil.CreateOrUpdate(ctx, r.Client, dep, func() error {
+		dep.Spec.Replicas = site.Spec.Replicas                         // desired Pod count
+		dep.Spec.Selector = &metav1.LabelSelector{MatchLabels: labels} // which Pods belong to it
+		dep.Spec.Template.Labels = labels
+		if len(dep.Spec.Template.Spec.Containers) == 0 { // build the Pod template only once
+			dep.Spec.Template.Spec.Containers = []corev1.Container{{
+				Name:         "web",
+				Image:        "nginx:1.27",
+				Ports:        []corev1.ContainerPort{{ContainerPort: 80}},
+				VolumeMounts: []corev1.VolumeMount{{Name: "html", MountPath: "/usr/share/nginx/html"}},
+			}}
+			dep.Spec.Template.Spec.Volumes = []corev1.Volume{{
+				Name: "html",
+				VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: cm.Name},
+				}},
+			}}
+		}
+		return controllerutil.SetControllerReference(site, dep, r.Scheme) // Website owns the Deployment
+	})
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	log.Info("deployment reconciled", "operation", op)
+
+	// 4. SERVICE giving the website a stable name inside the cluster.
+	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: site.Name, Namespace: site.Namespace}}
+	op, err = controllerutil.CreateOrUpdate(ctx, r.Client, svc, func() error {
+		svc.Spec.Selector = labels
+		svc.Spec.Ports = []corev1.ServicePort{{
+			Name: "http", Port: 80, TargetPort: intstr.FromInt32(80), Protocol: corev1.ProtocolTCP,
+		}}
+		return controllerutil.SetControllerReference(site, svc, r.Scheme) // Website owns the Service
+	})
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	log.Info("service reconciled", "operation", op)
+
+	return ctrl.Result{}, nil // success: wait for the next change
+}
+
+// SetupWithManager tells the Manager what to watch.
+func (r *WebsiteReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&webv1alpha1.Website{}). // reconcile when a Website changes
+		Owns(&corev1.ConfigMap{}).   // ...or a ConfigMap it owns changes (e.g. someone deletes it)
+		Owns(&appsv1.Deployment{}).  // ...or a Deployment it owns changes
+		Owns(&corev1.Service{}).     // ...or a Service it owns changes
+		Named("website").
+		Complete(r)
+}
+EOF
+
+# Verify file header and the 4 numbered reconciliation stages
+head -5 internal/controller/website_controller.go
+grep -n "// [0-9]\." internal/controller/website_controller.go
+```
+
+---
+
+## Step 2: Generate RBAC Manifests & Run Locally (`Ubuntu Window 1`)
+Regenerate `config/rbac/role.yaml` from the `+kubebuilder:rbac` markers and start the operator locally.
+
+```bash
+make manifests
+make run
+```
+> **Expected Behavior:** Logs `"operation": "created"` for `configmap/home-html`, `deployment/home`, and `service/home`, followed by `"operation": "unchanged"` as child watch events settle. Keep **Window 1** running.
+
+---
+
+## Step 3: Inspect the Created Child Objects (`Ubuntu Window 2`)
+Open a second Ubuntu terminal to verify the child resources and `ownerReferences` created for `Website/home`.
+
+```bash
+cd ~/website-operator
+kubectl get website,configmap,deployment,service,pods
+kubectl get deployment home -o jsonpath='{.metadata.ownerReferences}'; echo
+```
+
+---
+
+## Step 4: Expose & Dynamically Update the Website (`Window 3` + `Window 2`)
+
+### 1. Start Port-Forward (`Ubuntu Window 3`)
+```bash
+kubectl port-forward svc/home 8080:80
+```
+
+### 2. Fetch Initial Page, Patch Message & Verify Live Update (`Ubuntu Window 2`)
+```bash
+# Outputs: <h1>Welcome to KL University</h1>
+curl http://localhost:8080
+
+# Update only the Website spec
+kubectl patch website home --type=merge -p '{"spec":{"message":"Exams start Monday"}}'
+
+# Verify ConfigMap updates immediately
+kubectl get configmap home-html -o jsonpath='{.data.index\.html}'
+
+# Wait ~60 seconds for kubelet volume refresh, then verify updated page
+# Outputs: <h1>Exams start Monday</h1>
+curl http://localhost:8080
+```
+> **Note:** Press **`Ctrl+C`** in **Window 3** to stop `port-forward` before starting Step 5.
+
+---
+
+## Step 5: Experiments Proving the Operator Pattern (`Ubuntu Window 2`)
+Keep `make run` active in **Window 1** while running Experiments A–D in **Window 2**:
+
+### Experiment A: Scale via the `Website` Spec
+```bash
+kubectl patch website home --type=merge -p '{"spec":{"replicas":3}}'
+kubectl get pods -l app.kubernetes.io/instance=home
+```
+
+### Experiment B: Self-Healing on Manual `Deployment` Deletion
+```bash
+kubectl delete deployment home
+kubectl get deployment home
+```
+
+### Experiment C: Source-of-Truth Enforcement on Manual Drift
+```bash
+kubectl scale deployment home --replicas=1
+sleep 2
+kubectl get deployment home
+```
+
+### Experiment D: Garbage Collection on `Website` Deletion
+```bash
+kubectl delete website home
+sleep 3
+kubectl get configmap,deployment,service
+```
+
+---
+
+## Step 6: Build, Load & Deploy the Operator In-Cluster (`Window 1` + `Window 2`)
+
+### 1. Stop Local Runner & Build Container Image (`Ubuntu Window 1`)
+Press **`Ctrl+C`** in **Window 1** to stop `make run`, then build `website-operator:v0.1`:
+```bash
+make docker-build IMG=website-operator:v0.1
+```
+
+### 2. Import Image into `kind` Nodes (`Ubuntu Window 1`)
+> **Workaround Note:** Because `kind` v1.37 nodes use containerd config version `4`, import the saved image directly into each node's `k8s.io` containerd namespace:
+```bash
+for node in klu-control-plane klu-worker klu-worker2; do
+  docker save website-operator:v0.1 | docker exec -i "$node" ctr --namespace=k8s.io images import -
+done
+```
+
+### 3. Deploy Operator & Check Pod Status (`Ubuntu Window 1`)
+```bash
+make deploy IMG=website-operator:v0.1
+kubectl -n website-operator-system get pods
+```
+
+### 4. Recreate `home` & Check In-Cluster Operator Logs
+```bash
+# In Ubuntu Window 2:
+kubectl apply -f config/samples/web_v1alpha1_website.yaml
+sleep 3
+kubectl get deployment,service home
+
+# In Ubuntu Window 1:
+kubectl -n website-operator-system logs deploy/website-operator-controller-manager | tail -5
+```
+
+---
+
+## Step 7: Verify Least-Privilege RBAC Permissions (`Ubuntu Window 1`)
+Check what the operator's `ServiceAccount` is permitted to do inside the cluster:
+
+```bash
+SA=system:serviceaccount:website-operator-system:website-operator-controller-manager
+
+# Returns 'yes' (allowed by apps/deployments RBAC marker)
+kubectl auth can-i create deployments --as=$SA -A
+
+# Returns 'no' (not granted by any RBAC marker)
+kubectl auth can-i delete nodes --as=$SA
+```
+
+---
+
+## Step 8: Clean Up (`Ubuntu Window 1`)
+Delete the sample `Website` resource and remove the in-cluster operator deployment, RBAC resources, namespace, and CRD while keeping `~/website-operator` intact for Week 4.
+
+```bash
+kubectl delete website home
+make undeploy
+```
