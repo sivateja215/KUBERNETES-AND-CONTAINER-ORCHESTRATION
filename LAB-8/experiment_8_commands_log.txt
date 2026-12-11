@@ -1,0 +1,88 @@
+# ==============================================================================
+# Experiment 8: Test, Measure and Package the Website Operator
+# ==============================================================================
+
+# --- Step 0: Preparation ---
+cd ~/website-operator
+kubectl config use-context kind-klu
+head -2 internal/controller/website_controller.go
+ls internal/controller
+
+# --- Step 1: Add Test and Custom Metric Files ---
+# Created internal/controller/website_controller_test.go and internal/controller/metrics.go
+ls internal/controller
+grep -n "CRDDirectoryPaths" internal/controller/suite_test.go
+grep -n "By(" internal/controller/website_controller_test.go
+
+# --- Step 2: Run Unit Tests with envtest ---
+make test
+ls bin/k8s/*/
+
+# Intentionally break test assertion and verify failure
+sed -i 's/ContainSubstring("Hello KLU")/ContainSubstring("Hello KL University")/' internal/controller/website_controller_test.go
+make test
+
+# Restore test assertion and verify pass
+sed -i 's/ContainSubstring("Hello KL University")/ContainSubstring("Hello KLU")/' internal/controller/website_controller_test.go
+make test
+
+# --- Step 3: Wire Custom Metric & Expose /metrics ---
+sed -i '/meta.SetStatusCondition(&site.Status.Conditions, cond)/a\	websiteAvailability.WithLabelValues(string(cond.Status)).Inc()' internal/controller/website_controller.go
+grep -n "websiteAvailability" internal/controller/*.go
+make test
+
+make install
+# Window 1:
+go run ./cmd/main.go --metrics-bind-address=:8080 --metrics-secure=false
+
+# Window 2:
+kubectl apply -f config/samples/web_v1alpha1_website.yaml
+kubectl wait website/home --for=condition=Available --timeout=120s
+curl -s localhost:8080/metrics | grep website_reconcile
+curl -s localhost:8080/metrics | grep 'controller_runtime_reconcile_total{controller="website"'
+curl -s localhost:8080/metrics | grep 'workqueue_depth{controller="website"'
+kubectl delete website home
+# (Stopped go run in Window 1 with Ctrl+C)
+
+# --- Step 4: Build v0.2 Image & Package as dist/install.yaml ---
+make docker-build IMG=website-operator:v0.2
+
+# Stream image directly into kind nodes (workaround for containerd config version 4)
+for node in klu-control-plane klu-worker klu-worker2; do
+  docker save website-operator:v0.2 | docker exec -i "$node" ctr --namespace=k8s.io images import -
+done
+
+make build-installer IMG=website-operator:v0.2
+grep "^kind:" dist/install.yaml | sort | uniq -c
+
+kubectl apply -f dist/install.yaml
+kubectl -n website-operator-system get pods
+kubectl apply -f config/samples/web_v1alpha1_website.yaml
+kubectl wait website/home --for=condition=Available --timeout=120s
+kubectl delete website home
+kubectl delete -f dist/install.yaml
+
+# --- Step 5: Package as Helm Chart & Verify ---
+curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+helm version
+
+kubebuilder edit --plugins=helm/v2-alpha
+ls dist/chart
+
+# Configure dist/chart/values.yaml to use local website-operator:v0.2
+sed -i 's/repository: controller/repository: website-operator/' dist/chart/values.yaml
+sed -i 's/# tag: ""/tag: "v0.2"/' dist/chart/values.yaml
+sed -i 's/pullPolicy: Always/pullPolicy: IfNotPresent/' dist/chart/values.yaml
+grep -n -A6 "image:" dist/chart/values.yaml
+
+helm install website ./dist/chart --namespace website-operator-system --create-namespace
+helm list -n website-operator-system
+kubectl -n website-operator-system get pods
+
+kubectl apply -f config/samples/web_v1alpha1_website.yaml
+kubectl wait website/home --for=condition=Available --timeout=120s
+
+# --- Step 6: Clean Up & Stop Cluster Nodes ---
+kubectl delete website home
+helm uninstall website -n website-operator-system
+docker stop klu-control-plane klu-worker klu-worker2
