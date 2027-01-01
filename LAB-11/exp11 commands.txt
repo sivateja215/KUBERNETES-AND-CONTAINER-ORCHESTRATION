@@ -1,0 +1,143 @@
+# ==============================================================================
+# Experiment 11: Website v1beta1 with a Conversion Webhook
+# ==============================================================================
+
+# --- Step 0: Check the Starting Point ---
+cd ~/website-operator
+kubectl config use-context kind-klu
+kubectl -n cert-manager get pods
+ls "/mnt/d/M.Tech/1st Year/sem 2/KUBERNETES/KUBERNETES AND CONTAINER ORCHESTRATION/LAB-11/week6"
+
+# --- Step 1: Create the v1beta1 Version ---
+# 1.1 Scaffold v1beta1 without a new controller
+kubebuilder create api --group web --version v1beta1 --kind Website --resource --controller=false
+
+# 1.2 Keep the week6 folder path in a variable
+W="/mnt/d/M.Tech/1st Year/sem 2/KUBERNETES/KUBERNETES AND CONTAINER ORCHESTRATION/LAB-11/week6"
+
+# 1.3 Copy the v1beta1 type
+cp "$W/api/v1beta1/website_types.go" api/v1beta1/
+
+# 1.4 Verify only v1beta1 has +kubebuilder:storageversion
+grep -rn storageversion api/
+
+# --- Step 2: Create the Conversion Webhook and Copy Our Code ---
+# 2.1 Scaffold the conversion webhook
+kubebuilder create webhook --group web --version v1beta1 --kind Website --conversion --spoke v1alpha1
+
+# 2.2 Copy the hub, spoke, and round-trip tests
+cp "$W/api/v1beta1/website_conversion.go" api/v1beta1/
+cp "$W/api/v1alpha1/website_conversion.go" api/v1alpha1/
+cp "$W/api/v1alpha1/website_conversion_test.go" api/v1alpha1/
+
+# 2.3 Copy the webhook registration and controller
+cp "$W/internal/webhook/v1beta1/website_webhook.go" internal/webhook/v1beta1/
+cp "$W/internal/controller/website_controller.go" internal/controller/
+
+# 2.4 Copy the Week 6 controller test
+cp "$W/internal/controller/website_controller_test.go" internal/controller/
+
+# 2.5 Register v1beta1 in internal/controller/suite_test.go
+perl -pi -e 's|^(\s*webv1alpha1 "klu.edu/website-operator/api/v1alpha1"\n)|$1\twebv1beta1 "klu.edu/website-operator/api/v1beta1"\n|' internal/controller/suite_test.go
+perl -0pi -e 's|(err = webv1alpha1.AddToScheme\(scheme.Scheme\)\n\s*Expect\(err\).NotTo\(HaveOccurred\(\)\)\n)|$1\terr = webv1beta1.AddToScheme(scheme.Scheme)\n\tExpect(err).NotTo(HaveOccurred())\n|' internal/controller/suite_test.go
+grep -n "v1beta1" internal/controller/suite_test.go
+
+# 2.6 Read conversion functions
+grep -n -E "func|themeAnnotation =" api/v1alpha1/website_conversion.go
+
+# 2.7 Regenerate manifests and deepcopy code
+make manifests generate
+
+# 2.8 Check that the conversion patch is enabled
+grep -n "webhook" config/crd/kustomization.yaml
+
+# --- Step 3: Run the Round-Trip Tests ---
+# 3.1 Run only the conversion tests
+go test ./api/... -run 'SpokeHub|HubSpoke' -v
+
+# 3.2 Run all tests
+make test
+
+# --- Step 4: Break It on Purpose ---
+# 4.1 Comment out the annotation delete
+sed -i 's|^\(\s*\)delete(dst.Annotations, themeAnnotation)|\1// delete(dst.Annotations, themeAnnotation)|' api/v1alpha1/website_conversion.go
+grep -n "delete(dst.Annotations" api/v1alpha1/website_conversion.go
+
+# 4.2 Run the test again (catches the bug)
+go test ./api/... -run TestSpokeHubSpoke
+
+# 4.3 Restore the line and re-run both tests
+sed -i 's|// delete(dst.Annotations, themeAnnotation)|delete(dst.Annotations, themeAnnotation)|' api/v1alpha1/website_conversion.go
+go test ./api/... -run 'SpokeHub|HubSpoke'
+
+# --- Step 5: Deploy the Operator (v0.4) ---
+# 5.1 Build image (WSL2 DOCKER_CONFIG workaround) and load into kind nodes (containerd v4 workaround)
+DOCKER_CONFIG=$(mktemp -d) make docker-build IMG=website-operator:v0.4
+for node in klu-control-plane klu-worker klu-worker2; do
+  echo "Loading into $node..."
+  docker save website-operator:v0.4 | docker exec -i "$node" ctr -n k8s.io images import -
+done
+
+# 5.2 Deploy and wait for rollout
+make deploy IMG=website-operator:v0.4
+kubectl -n website-operator-system rollout status deploy/website-operator-controller-manager
+
+# 5.3 Check the conversion strategy
+kubectl get crd websites.web.klu.edu -o jsonpath='{.spec.conversion.strategy}'; echo
+
+# 5.4 Check both versions
+kubectl get crd websites.web.klu.edu -o jsonpath='{.spec.versions[*].name}'; echo
+
+# 5.5 Check the cert-manager caBundle for /convert
+kubectl get crd websites.web.klu.edu -o jsonpath='{.spec.conversion.webhook.clientConfig.caBundle}' | head -c 40; echo
+
+# --- Step 6: Use Both Versions ---
+# 6.1 Create a namespace for this lab
+kubectl create namespace lab11
+
+# 6.2 Write a Website as v1alpha1
+kubectl -n lab11 apply -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: home}
+spec: {message: "Welcome"}
+EOF
+
+# 6.3 Read it as v1beta1
+kubectl -n lab11 get websites.v1beta1.web.klu.edu home -o jsonpath='{.spec.page}'; echo
+
+# 6.4 Write a Website as v1beta1 with a dark theme
+kubectl -n lab11 apply -f - <<EOF
+apiVersion: web.klu.edu/v1beta1
+kind: Website
+metadata: {name: blog}
+spec:
+  page: {heading: "Blog", theme: dark}
+EOF
+
+# 6.5 Read it as v1alpha1
+kubectl -n lab11 get websites.v1alpha1.web.klu.edu blog -o yaml | grep -E 'theme|message'
+
+# 6.6 Patch it through v1alpha1
+kubectl -n lab11 patch websites.v1alpha1.web.klu.edu blog --type=merge -p '{"spec":{"replicas":3}}'
+
+# 6.7 Confirm the theme is still dark
+kubectl -n lab11 get ws blog -o jsonpath='{.spec.page.theme}'; echo
+
+# 6.8 List both Websites
+kubectl -n lab11 get ws
+
+# --- Step 7: storedVersions and the Dark Page ---
+# 7.1 Check storedVersions
+kubectl get crd websites.web.klu.edu -o jsonpath='{.status.storedVersions}'; echo
+
+# 7.2 Check the dark page generated by the controller
+kubectl -n lab11 get configmap blog-html -o jsonpath='{.data.index\.html}'; echo
+
+# 7.3 Confirm Week 5 defaulting still works for v1beta1
+kubectl -n lab11 get ws home -o jsonpath='{.spec.replicas}'; echo
+
+# --- Step 8: Clean Up ---
+# 8.1 Delete test Websites and namespace (keep the operator deployed for Experiment 12)
+kubectl delete ws --all -n lab11
+kubectl delete namespace lab11

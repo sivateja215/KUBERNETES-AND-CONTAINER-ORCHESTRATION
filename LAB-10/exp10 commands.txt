@@ -1,0 +1,135 @@
+# ==============================================================================
+# Experiment 10: Defaulting and Validating Webhooks for Websites
+# ==============================================================================
+
+# --- Step 0: Check the Starting Point ---
+cd ~/website-operator
+kubectl config use-context kind-klu
+head -2 api/v1alpha1/website_types.go
+kubectl get ws -A
+
+# --- Step 1: Install cert-manager (once per cluster) ---
+kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.2/cert-manager.yaml
+kubectl -n cert-manager wait --for=condition=Available deploy --all --timeout=180s
+kubectl -n cert-manager get pods
+
+# --- Step 2: Create the Webhooks and Add the Logic ---
+# 2.1 Scaffold both defaulting (mutating) and validating webhooks
+kubebuilder create webhook --group web --version v1alpha1 --kind Website --defaulting --programmatic-validation
+
+# 2.2 - 2.3 Copy lab-specific webhook logic and unit tests
+cp "/mnt/d/M.Tech/1st Year/sem 2/KUBERNETES/KUBERNETES AND CONTAINER ORCHESTRATION/LAB-10/website_webhook.go" internal/webhook/v1alpha1/website_webhook.go
+cp "/mnt/d/M.Tech/1st Year/sem 2/KUBERNETES/KUBERNETES AND CONTAINER ORCHESTRATION/LAB-10/website_webhook_test.go" internal/webhook/v1alpha1/website_webhook_test.go
+
+# 2.4 - 2.5 Verify key functions and webhook registration
+grep -n -E "func \(d \*WebsiteDefaulter\) Default|func \(v \*WebsiteValidator\) ValidateCreate|maxWebsitesPerNamespace =|GetAPIReader" internal/webhook/v1alpha1/website_webhook.go
+grep -n SetupWebsiteWebhookWithManager cmd/main.go
+
+# 2.6 Regenerate manifests
+make manifests generate
+
+# --- Step 3: Run the Unit Tests ---
+make test
+
+# --- Step 4: Build and Deploy the Operator in the Cluster ---
+# 4.1 Build the image (using temp DOCKER_CONFIG to bypass WSL2 credential helper issue)
+DOCKER_CONFIG=$(mktemp -d) make docker-build IMG=website-operator:v0.3
+
+# 4.2 Load image directly into all kind nodes (workaround for containerd config v4 error)
+for node in klu-control-plane klu-worker klu-worker2; do
+  echo "Loading into $node..."
+  docker save website-operator:v0.3 | docker exec -i "$node" ctr -n k8s.io images import -
+done
+
+# 4.3 Deploy the operator, webhook Service, Certificate, and webhook configs
+make deploy IMG=website-operator:v0.3
+
+# 4.4 Wait for the operator Pod to be ready
+kubectl -n website-operator-system rollout status deploy/website-operator-controller-manager
+
+# 4.5 - 4.6 Verify webhook configurations and cert-manager caBundle
+kubectl get mutatingwebhookconfigurations,validatingwebhookconfigurations | grep website
+kubectl get mutatingwebhookconfiguration website-operator-mutating-webhook-configuration -o jsonpath='{.webhooks[0].clientConfig.caBundle}' | head -c 40; echo
+
+# --- Step 5: The Mutating Webhook (Default Missing Fields) ---
+# 5.1 Create a prod Website without replicas (accepted; webhook defaults replicas to 2)
+kubectl create -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: blog}
+spec: {message: "Blog", environment: prod}
+EOF
+
+# 5.2 Check replicas of blog
+kubectl get ws blog -o jsonpath='{.spec.replicas}'; echo
+
+# 5.3 Create a dev Website without replicas (defaults to dev, replicas: 1)
+kubectl create -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: home}
+spec: {message: "Home"}
+EOF
+
+# 5.4 See replicas and the new environment label
+kubectl get ws -L web.klu.edu/environment
+
+# --- Step 6: The Validating Webhook (Reject and Warn) ---
+# 6.1 Create two test namespaces
+kubectl create namespace quota-test
+kubectl create namespace lab10
+
+# 6.2 Create 4 Websites in quota-test (q4 rejected by quota limit of 3)
+for n in q1 q2 q3 q4; do
+kubectl -n quota-test create -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: $n}
+spec: {message: "hi"}
+EOF
+done
+
+# 6.3 Same name q4 in lab10 (allowed; quota is per namespace)
+kubectl -n lab10 create -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: q4}
+spec: {message: "hi"}
+EOF
+
+# 6.4 Warning test: replicas > 3 (allowed, with non-blocking Warning printed)
+kubectl -n lab10 create -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: big}
+spec: {message: "hi", replicas: 4}
+EOF
+
+# --- Step 7: When the Webhook Is Down (failurePolicy: Fail) ---
+# 7.1 Scale the operator to 0
+kubectl -n website-operator-system scale deploy/website-operator-controller-manager --replicas=0
+
+# 7.2 Try to create a valid Website (fails with connection refused)
+kubectl -n lab10 create -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: down}
+spec: {message: "hi"}
+EOF
+
+# 7.3 Scale the operator back to 1
+kubectl -n website-operator-system scale deploy/website-operator-controller-manager --replicas=1
+kubectl -n website-operator-system rollout status deploy/website-operator-controller-manager
+
+# 7.4 Try creating 'down' again (succeeds)
+kubectl -n lab10 create -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: down}
+spec: {message: "hi"}
+EOF
+
+# --- Step 8: Clean Up ---
+kubectl delete ws --all -A
+kubectl delete namespace quota-test lab10
+make undeploy

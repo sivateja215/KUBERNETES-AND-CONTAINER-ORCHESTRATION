@@ -1,0 +1,128 @@
+# ==============================================================================
+# Experiment 9: Schema, CEL Rules and Subresources for the Website API
+# ==============================================================================
+
+# --- Step 0: Preparation & Start Cluster ---
+docker start klu-control-plane klu-worker klu-worker2
+cd ~/website-operator
+kubectl config use-context kind-klu
+kubectl get websites -A
+
+# --- Step 1: Install the Week 5 Types ---
+cp "/mnt/d/M.Tech/1st Year/sem 2/KUBERNETES/KUBERNETES AND CONTAINER ORCHESTRATION/LAB-9/website_types.go" api/v1alpha1/website_types.go
+head -3 api/v1alpha1/website_types.go
+grep -n "XValidation" api/v1alpha1/website_types.go
+make manifests generate
+make install
+
+# --- Step 2: Read the Generated CRD ---
+grep -n -A3 x-kubernetes-validations config/crd/bases/web.klu.edu_websites.yaml
+grep -E "shortNames|categories|maxLength|specReplicasPath|- dev|- prod|- ws|- klu" config/crd/bases/web.klu.edu_websites.yaml
+
+# --- Step 3: Run the Operator (Window 1) ---
+make run
+
+# --- Step 4: The Validation Test Table (Window 2) ---
+cd ~/website-operator
+
+# 4.1 - 4.2 Row 1: dev Website, no replicas (accepted; default environment = dev)
+kubectl apply -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: row1}
+spec: {message: "Welcome"}
+EOF
+kubectl get website row1 -o jsonpath='{.spec.environment}'; echo
+
+# 4.3 Row 2: replicas: 9 (rejected by Maximum=5)
+kubectl apply -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: row2}
+spec: {message: "Hi", replicas: 9}
+EOF
+
+# 4.4 Row 3: 201-character message (rejected by MaxLength=200)
+MSG=$(printf 'x%.0s' $(seq 1 201))
+kubectl apply -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: row3}
+spec: {message: "$MSG"}
+EOF
+
+# 4.5 Row 4: environment: test (rejected by Enum=dev;prod)
+kubectl apply -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: row4}
+spec: {message: "Hi", environment: test}
+EOF
+
+# 4.6 Row 5: prod, no replicas (rejected by CEL rule)
+kubectl apply -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: row5}
+spec: {message: "Hi", environment: prod}
+EOF
+
+# 4.7 Row 6: prod, replicas: 1 (rejected by CEL rule)
+kubectl apply -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: row6}
+spec: {message: "Hi", environment: prod, replicas: 1}
+EOF
+
+# 4.8 Row 7: prod, replicas: 2 (accepted)
+kubectl apply -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: row7}
+spec: {message: "Exams", environment: prod, replicas: 2}
+EOF
+
+# 4.9 Row 8: change row1 from dev to prod (rejected by CEL transition rule)
+kubectl patch ws row1 --type=merge -p '{"spec":{"environment":"prod","replicas":2}}'
+
+# 4.10 See what was saved (only row1 and row7)
+kubectl get ws
+
+# --- Step 5: The Scale Subresource ---
+kubectl scale ws row1 --replicas=3
+kubectl get ws row1
+kubectl scale ws row1 --replicas=9
+kubectl scale ws row7 --replicas=1
+
+# --- Step 6: Discovery Features ---
+kubectl get ws
+kubectl get klu
+kubectl api-resources --api-group=web.klu.edu
+kubectl explain website.spec.environment
+
+# --- Step 7: Write Your Own CEL Rule ---
+sed -i '/+kubebuilder:validation:MinLength=1/i\	// +kubebuilder:validation:XValidation:rule="!self.lowerAscii().contains(\x27<script\x27)",message="scripts are not allowed"' api/v1alpha1/website_types.go
+grep -n -C1 "lowerAscii" api/v1alpha1/website_types.go
+make manifests install
+
+# Test uppercase <SCRIPT> (rejected)
+kubectl apply -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: xss}
+spec: {message: "<SCRIPT>alert(1)</SCRIPT>"}
+EOF
+
+# Test a normal message (accepted)
+kubectl apply -f - <<EOF
+apiVersion: web.klu.edu/v1alpha1
+kind: Website
+metadata: {name: safe}
+spec: {message: "Results on Friday"}
+EOF
+
+# --- Step 8: Clean Up ---
+# Window 2 (while operator is still running):
+kubectl delete ws --all
+# Window 1: press Ctrl+C to stop make run
